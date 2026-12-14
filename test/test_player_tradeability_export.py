@@ -1,7 +1,11 @@
 import json
 from pathlib import Path
 
-from scripts.items.export_player_tradeability import build_export, export_bytes, export_source_bytes
+from scripts.items.export_player_tradeability import (
+    build_export,
+    export_bytes,
+    export_source_bytes,
+)
 
 
 def test_exact_version_ids_use_explicit_yes_no_not_exchange_or_missing_defaults():
@@ -57,11 +61,15 @@ def test_deterministic_bytes_include_all_exact_ids_and_provenance():
 
 def test_checkout_line_endings_do_not_change_source_digest_or_output():
     source = b'{\n"Pack": "{{Infobox Item|name=Pack|id=4|tradeable=No}}"\n}\n'
-    assert export_source_bytes(source) == export_source_bytes(source.replace(b"\n", b"\r\n"))
+    assert export_source_bytes(source) == export_source_bytes(
+        source.replace(b"\n", b"\r\n")
+    )
 
 
 def test_leading_zero_version_suffix_is_rejected_without_losing_its_explicit_no():
-    pages = {"Version": "{{Infobox Item|name=Version|id01=520|tradeable=Yes|tradeable01=No}}"}
+    pages = {
+        "Version": "{{Infobox Item|name=Version|id01=520|tradeable=Yes|tradeable01=No}}"
+    }
     result = build_export(pages, "f" * 64)
     assert result["rows"] == []
     assert result["diagnostics"][0]["reason"] == "noncanonical-version"
@@ -103,3 +111,64 @@ def test_exact_cached_policy_boundaries_and_noteability_have_matching_item_ids()
     assert rows[34065]["noteable"] is True
     assert rows[28887]["noteable"] is True
     assert rows[12747]["noteable"] is False
+
+
+def test_target_cache_identity_filter_preserves_only_exact_applicable_policies():
+    pages = {
+        "A": "{{Infobox Item|name=Bone in vinegar|id=1|tradeable=No}}",
+        "B": "{{Infobox Item|name=Burnt meat|id=2|tradeable=Yes}}",
+        "C": "{{Infobox Item|name=Retired|id=3|tradeable=No}}",
+        "D": "{{Infobox Item|name=Template|id=4|tradeable=Yes}}",
+    }
+    source = json.dumps(pages).encode()
+    cache = json.dumps(
+        {
+            "revision": 243,
+            "items": [
+                {"id": 1, "name": "Goblin skull in vinegar", "placeholderTemplate": -1},
+                {"id": 2, "name": "Burnt meat", "placeholderTemplate": -1},
+                {"id": 3, "name": "Null", "placeholderTemplate": -1},
+                {"id": 4, "name": "Template", "placeholderTemplate": 14401},
+            ],
+        }
+    ).encode()
+    output = export_source_bytes(source, cache)
+    assert output == export_source_bytes(source, cache)
+    result = json.loads(output)
+    assert [(r["id"], r["playerTradeable"]) for r in result["rows"]] == [(2, True)]
+    assert {
+        r["id"]
+        for r in result["diagnostics"]
+        if r["reason"] == "target-cache-identity-mismatch"
+    } == {1, 3, 4}
+    assert (
+        result["input_sha256"]
+        != json.loads(export_source_bytes(source))["input_sha256"]
+    )
+
+
+def test_target_cache_input_cannot_alias_duplicate_item_ids():
+    import pytest
+
+    row = {"id": 1, "name": "Item", "placeholderTemplate": -1}
+    with pytest.raises(ValueError, match="duplicate"):
+        export_source_bytes(
+            b"{}", json.dumps({"revision": 243, "items": [row, row]}).encode()
+        )
+
+
+def test_target_cache_shape_validation_has_consistent_errors():
+    import pytest
+
+    for cache in [
+        [],
+        None,
+        {"revision": True, "items": []},
+        {"revision": 243, "items": [None]},
+        {
+            "revision": 243,
+            "items": [{"id": True, "name": "Item", "placeholderTemplate": -1}],
+        },
+    ]:
+        with pytest.raises(ValueError, match="Invalid"):
+            export_source_bytes(b"{}", json.dumps(cache).encode())

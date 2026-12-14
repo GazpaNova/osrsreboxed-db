@@ -190,9 +190,58 @@ def export_bytes(pages, input_sha256):
     ).encode("utf-8")
 
 
-def export_source_bytes(source):
+def export_source_bytes(source, cache_source=None):
     normalized = source.replace(b"\r\n", b"\n")
-    return export_bytes(json.loads(normalized), hashlib.sha256(normalized).hexdigest())
+    if cache_source is None:
+        return export_bytes(
+            json.loads(normalized), hashlib.sha256(normalized).hexdigest()
+        )
+    normalized_cache = cache_source.replace(b"\r\n", b"\n")
+    cache = json.loads(normalized_cache)
+    if (
+        not isinstance(cache, dict)
+        or type(cache.get("revision")) is not int
+        or cache["revision"] <= 0
+        or not isinstance(cache.get("items"), list)
+    ):
+        raise ValueError("Invalid target cache identities")
+    identities = {}
+    for row in cache["items"]:
+        if (
+            not isinstance(row, dict)
+            or type(row.get("id")) is not int
+            or row["id"] < 0
+            or row["id"] in identities
+            or not isinstance(row.get("name"), str)
+            or type(row.get("placeholderTemplate")) is not int
+        ):
+            raise ValueError("Invalid or duplicate target cache item identity")
+        identities[row["id"]] = row
+    digest = hashlib.sha256(normalized + b"\0" + normalized_cache).hexdigest()
+    result = build_export(json.loads(normalized), digest)
+    applicable = []
+    for row in result["rows"]:
+        native = identities.get(row["id"])
+        if (
+            native is None
+            or native["placeholderTemplate"] != -1
+            or normalized_name(native["name"]) != normalized_name(row["name"])
+        ):
+            result["diagnostics"].append(
+                {
+                    "page": row["sourcePage"],
+                    "id": row["id"],
+                    "reason": "target-cache-identity-mismatch",
+                    "wikiName": row["name"],
+                    "cacheName": native["name"] if native else None,
+                    "cacheRevision": cache["revision"],
+                }
+            )
+        else:
+            applicable.append(row)
+    result["rows"] = applicable
+    result["diagnostics"].sort(key=lambda row: json.dumps(row, sort_keys=True))
+    return (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def main():
@@ -205,9 +254,16 @@ def main():
         "--out", type=Path, default=root / "docs/item-player-tradeability.json"
     )
     parser.add_argument("--check", action="store_true")
+    parser.add_argument(
+        "--cache-identities",
+        type=Path,
+        help="Optional parsed target-cache identities; stale Wiki identities are reported and omitted, never renamed or inferred",
+    )
     args = parser.parse_args()
     source = args.source.read_bytes()
-    output = export_source_bytes(source)
+    output = export_source_bytes(
+        source, args.cache_identities.read_bytes() if args.cache_identities else None
+    )
     if args.check:
         if args.out.read_bytes() != output:
             raise SystemExit("Explicit player-tradeability export is stale")
